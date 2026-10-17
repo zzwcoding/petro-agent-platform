@@ -2,7 +2,11 @@
  * A1V2 落地页钉测（对话任务状态机——V2-74 对话任务面，ZCode 会话式交互）。
  *
  * 守什么（A1V2.jsx 交互面——机器可验）：
- * - mount 拉最近任务 listRunsV2(20)；对话行在档、状态文案与 waiting_ask 金色询问图标；
+ * - mount 拉最近任务 listRunsV2(20, 0)；对话行在档、状态文案与 waiting_ask 金色询问图标；
+ * - V2-81 左栏分页与滚动加载：满页（恰 20 条）＝「上拉加载更多」＋计数行「已加载 N 个对话」，
+ *   滚到底续取 offset＝已加载行数并追加、不足页＝「已全部加载」且不再发请求；下拉刷新
+ *   （顶部继续上滑过阈值／点「↓ 下拉刷新」行）＝重拉已加载窗口（offset 0）；回合收束
+ *   复拉同门——窗口不缩水（limit＝min(100, max(20, 已加载行数))）；
  * - V2-74 分组：followup_of 链分组＝一链一行（行＝链根问句标题；行 2＝最新轮状态/轮数/
  *   时间，最近活跃在前）；链根不在窗内＝自成一对话（窗界兜底）；
  * - 打开对话（整行点击）：行高亮（data-selected）、中栏全轮次连续呈现（问＋答＋状态；
@@ -118,12 +122,12 @@ const approveBtn = () => screen.getByText(/^批\s*准$/)
 const rejectBtn = () => screen.getByText(/^驳\s*回$/)
 
 describe('A1V2 历史对话栏 · mount 拉取与行状态（V2-73）', () => {
-  it('listRunsV2(20) 首拉；两行在档＋状态文案＋waiting_ask 金色询问图标；行内无「追问此任务」链接（R1）', async () => {
+  it('listRunsV2(20, 0) 首拉；两行在档＋状态文案＋waiting_ask 金色询问图标；行内无「追问此任务」链接（R1）', async () => {
     render(<A1V2Landing />)
     expect(await screen.findByText('9 月上旬各井日产油量是多少？')).toBeTruthy()
     expect(screen.getByText('帮我预测明年油价走势')).toBeTruthy()
     expect(listRunsV2).toHaveBeenCalledTimes(1)
-    expect(listRunsV2).toHaveBeenCalledWith(20) // mount 缺省 20 条
+    expect(listRunsV2).toHaveBeenCalledWith(20, 0) // mount 首页＝limit 20、offset 0（V2-81）
     expect(screen.getByText('共 2 个对话')).toBeTruthy() // 数据在位→计数行渲染（失败态撤下，另钉）
 
     // V1 式列内 UI：行1 标题（waiting_ask 前缀金色询问图标）＋行2 dim 状态文案
@@ -551,6 +555,127 @@ describe('A1V2 · 列表读口失败态与空态分离（UI-14 同位纪律）',
     await waitFor(() => expect(listRunsV2).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(screen.getByText('暂无数据')).toBeTruthy())
     expect(screen.queryByText(/^共 /)).toBeNull() // 失败态≠空库——计数行不渲染
+  })
+})
+
+// ---------- V2-81 左栏分页与滚动加载（下拉刷新／上拉加载） ----------
+
+describe('A1V2 · 左栏分页与滚动加载（V2-81）', () => {
+  /** 造 n 条假 run（时间递减——同真读口 created_at 降序形；run_id 带页前缀免跨页去重）。 */
+  function makeRuns(n, prefix) {
+    return Array.from({ length: n }, (_, i) => ({
+      run_id: `${prefix}-${i}`,
+      question: `${prefix} 问句 ${i}`,
+      status: 'completed',
+      answer: `答案 ${i}`,
+      followup_of: '',
+      created_at: `2026-10-12T${String(23 - i).padStart(2, '0')}:00:00`,
+      updated_at: `2026-10-12T${String(23 - i).padStart(2, '0')}:00:05`
+    }))
+  }
+
+  /** 左栏滚动容器（data-testid 定位）。 */
+  function listEl() {
+    return document.querySelector('[data-testid="a1v2-list"]')
+  }
+
+  /** 造滚动几何（jsdom 无布局——scrollHeight/clientHeight 为 0，须显式定义）并滚到底。 */
+  function scrollToBottom(el) {
+    Object.defineProperty(el, 'scrollHeight', { value: 1000, configurable: true })
+    Object.defineProperty(el, 'clientHeight', { value: 300, configurable: true })
+    el.scrollTop = 800 // 800 + 300 ≥ 1000 − 24——进底部阈值
+    fireEvent.scroll(el)
+  }
+
+  /** 等一拍（确认「不再发请求」类负断言——不能只看同步态）。 */
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0))
+
+  it('满页（恰 20 条）→「上拉加载更多」＋计数行「已加载」；滚到底续取 offset=20 追加', async () => {
+    const page1 = makeRuns(20, 'p1')
+    const page2 = makeRuns(3, 'p2')
+    listRunsV2.mockResolvedValueOnce(page1).mockResolvedValueOnce(page2)
+    render(<A1V2Landing />)
+    expect(await screen.findByText('已加载 20 个对话')).toBeTruthy() // 满页＝可能还有更早页
+    expect(screen.getByText('上拉加载更多')).toBeTruthy()
+    expect(listRunsV2).toHaveBeenNthCalledWith(1, 20, 0)
+
+    scrollToBottom(listEl())
+    await waitFor(() => expect(listRunsV2).toHaveBeenCalledTimes(2))
+    expect(listRunsV2).toHaveBeenNthCalledWith(2, 20, 20) // offset＝已加载行数
+    expect(await screen.findByText('p2 问句 0')).toBeTruthy() // 第二页行追加在档
+    expect(await screen.findByText('共 23 个对话')).toBeTruthy() // 不足页＝到底
+    expect(screen.queryByText('上拉加载更多')).toBeNull()
+    expect(screen.getByText('已全部加载')).toBeTruthy()
+  })
+
+  it('不足页（<20）＝到底：「共 N 个对话」＋「已全部加载」，滚到底不再发请求', async () => {
+    listRunsV2.mockResolvedValue(makeRuns(3, 'q'))
+    render(<A1V2Landing />)
+    expect(await screen.findByText('共 3 个对话')).toBeTruthy()
+    expect(screen.getByText('已全部加载')).toBeTruthy()
+    scrollToBottom(listEl())
+    await flush()
+    expect(listRunsV2).toHaveBeenCalledTimes(1) // 到底＝不再发请求（hasMore 闸）
+  })
+
+  it('下拉刷新：顶部继续上滑累计过阈值 → 重拉窗口；未过阈值不触发；点「↓ 下拉刷新」行同效', async () => {
+    listRunsV2.mockResolvedValue(makeRuns(3, 'r'))
+    render(<A1V2Landing />)
+    await screen.findByText('共 3 个对话')
+    const el = listEl()
+    el.scrollTop = 0 // 在顶（未过 0 不触发）
+    fireEvent.wheel(el, { deltaY: -30 })
+    await flush()
+    expect(listRunsV2).toHaveBeenCalledTimes(1) // 累计 30 < 80——不触发
+
+    fireEvent.wheel(el, { deltaY: -60 }) // 累计 90 ≥ 80——触发重拉
+    await waitFor(() => expect(listRunsV2).toHaveBeenCalledTimes(2))
+    expect(listRunsV2).toHaveBeenNthCalledWith(2, 20, 0) // 重拉已加载窗口（3 < 20 → 20）
+
+    fireEvent.click(screen.getByText('↓ 下拉刷新'))
+    await waitFor(() => expect(listRunsV2).toHaveBeenCalledTimes(3))
+    expect(listRunsV2).toHaveBeenNthCalledWith(3, 20, 0)
+  })
+
+  it('翻页不前进（读口不认 offset——续取回到同一窗口）→ 收口「已全部加载」，不再空转请求', async () => {
+    listRunsV2.mockResolvedValue(makeRuns(20, 'z')) // 两次都回同一页（同 run_id 集）
+    render(<A1V2Landing />)
+    expect(await screen.findByText('已加载 20 个对话')).toBeTruthy()
+    scrollToBottom(listEl())
+    await waitFor(() => expect(listRunsV2).toHaveBeenCalledTimes(2))
+    expect(listRunsV2).toHaveBeenNthCalledWith(2, 20, 20)
+    // 新数据 0 行＝不前进：护栏收口（免同窗口反复请求）
+    expect(await screen.findByText('已全部加载')).toBeTruthy()
+    expect(screen.queryByText('上拉加载更多')).toBeNull()
+    scrollToBottom(listEl())
+    await flush()
+    expect(listRunsV2).toHaveBeenCalledTimes(2) // 收口后滚动不再发请求
+  })
+
+  it('回合收束复拉＝重拉已加载窗口（offset 0、limit＝已加载行数）——新轮进列表且已加载页不缩水', async () => {
+    let h = null
+    postAskV2.mockImplementation((body, handlers) => { h = handlers; return Promise.resolve({ lastEventId: '' }) })
+    let call = 0 // 逐页给不同 run_id 前缀——跨页去重不吃掉第二页
+    listRunsV2.mockImplementation(() => {
+      call += 1
+      return Promise.resolve(makeRuns(20, `s${call}`))
+    })
+    render(<A1V2Landing />)
+    expect(await screen.findByText('已加载 20 个对话')).toBeTruthy()
+    scrollToBottom(listEl())
+    await waitFor(() => expect(listRunsV2).toHaveBeenCalledTimes(2))
+    expect(listRunsV2).toHaveBeenNthCalledWith(2, 20, 20)
+    expect(await screen.findByText('已加载 40 个对话')).toBeTruthy() // 两满页＝40
+
+    const inp = screen.getByPlaceholderText('输入问题（Enter 发送）')
+    fireEvent.change(inp, { target: { value: '新问题' } })
+    pressEnter(inp)
+    await waitFor(() => expect(postAskV2).toHaveBeenCalledTimes(1))
+    h.onFrame({ event: 'session', data: { run_id: 'run-pg', resume: false } })
+    h.onFrame({ event: 'done', data: { run_id: 'run-pg' } })
+    h.onDone()
+    await waitFor(() => expect(listRunsV2).toHaveBeenCalledTimes(3))
+    expect(listRunsV2).toHaveBeenNthCalledWith(3, 40, 0) // 窗口＝已加载 40 行——不缩水回 20
   })
 })
 

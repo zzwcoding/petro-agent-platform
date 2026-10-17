@@ -7,7 +7,8 @@
   组合——不改 persistence、不自造 SQL；跨进程历史面缺口随本票登记）；
 - GET /api/v2/chat/runs → [{run_id,question,status,answer,followup_of,created_at,updated_at}]
   （RunListItem 合同形——answer 全文随行，时间为 ISO 字符串）；
-- limit 夹取 1..100 静默（越界不 400——只读面宽容）。
+- limit 夹取 1..100 静默（越界不 400——只读面宽容）；offset 翻页（V2-81：降序行集上
+  跳过的行数，缺省 0、负数按 0、越界＝空页，三形皆静默不 400）。
 
 接口级测试（modules.md api 卡 Seam 行——FastAPI TestClient，不起真实端口）；
 runtime 装配照抄 tests/api/test_v2_asks.py（内存簿记表＋台账投影端口＋剧本 completer＋
@@ -148,6 +149,76 @@ def test_limit_one_returns_newest_and_large_limit_clamps(env: Any) -> None:
     large = client.get("/api/v2/chat/runs", params={"limit": 500}, headers=ACTOR)
     assert large.status_code == 200  # 越界静默夹取——不 400
     assert len(large.json()) == 2  # 夹到上限内全量仍在
+
+
+# ---------- offset 翻页（V2-81）：逐页取、越界空页、负数按 0，皆静默不 400 ----------
+
+
+@pytest.fixture
+async def env_three(tmp_path: Any) -> AsyncIterator[tuple[TestClient, ConnectionManager]]:
+    """三问底座（`env` 剧本只够两问——本用例需三 run 才能覆盖 offset 0/1/2）。
+    剧本按轮倍增（决策段每问两发：澄清分解＋工具匹配）；引擎末位驻留
+    （`V2QueueEngine`：`len > 1` 出列，否则驻留——故两条出数可驱动三问）。"""
+    v2 = _v2()
+    note = v2.v2_ledger_note(v2.v2_ledger_dump(), "日产油量")
+    script = {
+        "understand": [v2.V2_UNDERSTAND],
+        "decision": [
+            v2.v2_decompose(
+                subtask_id="s1",
+                question="2025-09-01 到 09-03 各井日产油量",
+                ledger_notes=note,
+                chain="data",
+            ),
+            v2.v2_matches(
+                v2.v2_data_match(
+                    subtask_id="s1", slot="日产油量", start="2025-09-01", end="2025-09-03"
+                )
+            ),
+        ] * 3,
+        "answer": ["答案：N-01 井 2025-09-01 日产油量 21.16 吨 [1]。"],
+    }
+    async for pair in _make_client(
+        tmp_path,
+        engine=v2.V2QueueEngine([_rows_outcome(), _rows_outcome()]),
+        script=script,
+    ):
+        yield pair
+
+
+def test_offset_pages_through_rows_and_clamps_silently(env_three: Any) -> None:
+    """三问三 run（时钟冻结定序：08:00 → 09:00 → 10:00）——limit=1 配 offset 0/1/2
+    逐页取到最新/次新/最旧（降序行集上的跳过语义）；offset=3 越界＝[]；offset=-5
+    按 0 处理＝同首页；三形皆 200 不 400（只读面宽容——合同 V2-81 改后行逐字）。"""
+    client, _db = env_three
+    previous = clock.set_clock(lambda: datetime(2026, 10, 12, 8, 0, 0))
+    try:
+        _post_ask(client, "第一问：9 月上旬日产油量")
+        clock.set_clock(lambda: datetime(2026, 10, 12, 9, 0, 0))
+        _post_ask(client, "第二问：9 月中旬日产油量")
+        clock.set_clock(lambda: datetime(2026, 10, 12, 10, 0, 0))
+        _post_ask(client, "第三问：9 月下旬日产油量")
+    finally:
+        clock.set_clock(previous)
+
+    def page(offset: int) -> list[dict[str, Any]]:
+        resp = client.get(
+            "/api/v2/chat/runs", params={"limit": 1, "offset": offset}, headers=ACTOR
+        )
+        assert resp.status_code == 200  # 只读面宽容——越界/负数静默不 400
+        return resp.json()
+
+    assert [p[0]["question"] for p in (page(0), page(1), page(2))] == [
+        "第三问：9 月下旬日产油量",  # offset=0＝最新
+        "第二问：9 月中旬日产油量",  # offset=1＝次新
+        "第一问：9 月上旬日产油量",  # offset=2＝最旧
+    ]
+    assert page(3) == []  # 越界＝合法空页
+    assert page(-5) == page(0)  # 负数按 0 处理＝同首页
+
+    # 缺省形不变（V2-73 契约向后兼容）：不传 offset 即 offset=0
+    bare = client.get("/api/v2/chat/runs", params={"limit": 1}, headers=ACTOR)
+    assert [i["question"] for i in bare.json()] == ["第三问：9 月下旬日产油量"]
 
 
 # ---------- 追问链：followup_of 落 run 行并随列表读口带出（V2-74 对话任务面） ----------

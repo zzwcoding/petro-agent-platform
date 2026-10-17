@@ -188,11 +188,17 @@ def _choice_of(body: ResumeBody) -> AskChoice:
 
 @router.get("/runs")
 async def list_runs(
-    actor: CurrentActor, store: StoreDep, registry: RegistryDep, limit: int = 20
+    actor: CurrentActor,
+    store: StoreDep,
+    registry: RegistryDep,
+    limit: int = 20,
+    offset: int = 0,
 ) -> list[RunListItem]:
-    """GET /api/v2/chat/runs?limit=N → 最近 N 条任务（V2-73 会话历史读口）。
+    """GET /api/v2/chat/runs?limit=N&offset=M → 最近 N 条任务（V2-73 会话历史读口）。
 
     created_at 降序；limit 夹取 1..100（越界静默夹取，不 400——只读面宽容）。
+    offset（V2-81 翻页）＝在该降序行集上跳过的行数：缺省 0，负数按 0，越界＝合法
+    空页——三形皆静默，与 limit 同款「只读面宽容」口径（前端上拉加载逐页取数）。
     **行集来源（本层装配形状——登记缺口）**：run 号集＝本进程 SSE 帧桥注册表
     （`RunStreamRegistry.run_ids`）；行投影＝persistence 读口 `RunStore.run`（既有
     读口组合——不改 persistence、不自造 SQL）。故持久库中**非本进程服务过**的历史
@@ -206,6 +212,7 @@ async def list_runs(
     ]
     rows.sort(key=lambda row: row.created_at, reverse=True)
     wanted = max(1, min(limit, 100))
+    start = max(0, offset)
     return [
         RunListItem(
             run_id=row.run_id,
@@ -217,7 +224,7 @@ async def list_runs(
             updated_at=row.updated_at.isoformat(),
             supplements=[dict(entry) for entry in row.supplements] or None,
         )
-        for row in rows[:wanted]
+        for row in rows[start : start + wanted]
     ]
 
 

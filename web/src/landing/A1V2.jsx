@@ -38,6 +38,20 @@
  * `- ` 清单＋逐行引标 [n]），正文由 landing/AnswerView.jsx（marked lexer→React 元素）
  * 渲染，不再 pre-wrap 显示记号；正文 [n] 点击＝开引用抽屉并高亮/滚动到对应 index 条目。
  * 历史轮次（DB 行 answer）无引用数据可查，不传 onCite＝引标不切分（纯文本原样）。
+ *
+ * 左栏分页与滚动加载（V2-81）：取数不再写死 20 条——左栏 Card body 内是滚动容器，
+ * 每页 `PAGE_SIZE` 条按 `offset` 累积（合同 `GET /api/v2/chat/runs?limit=N&offset=M`）：
+ * - 上拉加载：滚动到距底阈值内且还有更早页 → 续取下一页追加（底部行给「上拉加载更多／
+ *   加载中…／已全部加载」三态）；「还有更早页」判据＝本页行数恰等于本页请求的 limit。
+ * - 下拉刷新：容器在顶（scrollTop ≤ 0）时继续向上滚、累计过阈值 → 重拉已加载窗口；
+ *   顶部「↓ 下拉刷新」行点击同效（桌面无触摸手势，两条路都给）。
+ * - 回合收束（settleTurn）复拉＝重拉「已加载窗口」（offset 0、limit＝min(100, max(PAGE_SIZE,
+ *   已加载行数))）——新轮进列表且已加载的页不缩水；已加载行数走 ref（settleTurn 是
+ *   发送时刻创建的闭包，读不到最新 state）。
+ * - 不前进即停（护栏）：追加页一行新数据都没带来（读口不认 offset 等版本错配）即收口——
+ *   免得滚动空转反复请求同一窗口。
+ * 已知缝（如实登记）：链分组跨页——降序取数下追问轮先于链根进窗时该轮暂自成一对话行
+ * （既有窗界兜底），链根载入后合并。
  */
 import { useEffect, useRef, useState } from 'react'
 import {
@@ -136,12 +150,20 @@ function buildThreads(runs) {
 
 const SESSION_KEY = 'a1v2.session' // V2-78 刷新现场恢复键（rootId＋线程锚）
 
+// V2-81 左栏分页（取数不再写死 20 条）
+const PAGE_SIZE = 20 // 每次上拉加载的页大小
+const MAX_LIST_LIMIT = 100 // 重拉窗口上限＝后端夹取值（合同 limit 1..100）——不越界发请求
+const PULL_TRIGGER = 80 // 下拉刷新触发阈值（顶部继续上滚的累计像素）
+const BOTTOM_TRIGGER = 24 // 距底多少像素内触发上拉加载
+
 export default function A1V2Landing() {
   const [items, setItems] = useState([]) // 实时回合流 {type:'user'|'assistant', text?, turn?}
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
-  const [runs, setRuns] = useState([]) // 左栏最近任务（V2-73 读口——V2-74 按链分组）
+  const [runs, setRuns] = useState([]) // 左栏已加载任务（V2-73 读口——V2-74 按链分组；V2-81 分页累积）
   const [runsReady, setRunsReady] = useState(false) // 列表数据在位旗标——失败态≠空库（计数行只在数据在位时渲染）
+  const [hasMore, setHasMore] = useState(false) // 还有更早的页（本页恰满＝有；不足＝到底——V2-81）
+  const [listBusy, setListBusy] = useState(false) // 分页在飞（下拉刷新/上拉加载共用——两处文案同源）
   // V2-78 刷新现场恢复：初始值从 sessionStorage 还原（本页会话级——新标签页＝新会话态）
   const [thread, setThread] = useState(() => {
     try {
@@ -163,6 +185,10 @@ export default function A1V2Landing() {
   }) // 输入线程锚 {runId,label}——恒指向已收口 run（收口态闸见头注）；刷新恢复
   const busyRef = useRef(false)
   const convRef = useRef(null)
+  const listRef = useRef(null) // 左栏滚动容器（下拉/上拉手势面——V2-81）
+  const pullRef = useRef(0) // 顶部继续上滚的累计像素（V2-81）
+  const listBusyRef = useRef(false) // 分页在飞闸（滚动事件高频——不许并发分页）
+  const runsRef = useRef([]) // 已加载行数（重拉窗口用——settleTurn 是发送时刻的闭包，读不到最新 state）
 
   // V2-78 现场持久化：对话选中＋线程锚随变随存（刷新后 restore 初始化器读回）
   useEffect(() => {
@@ -190,11 +216,45 @@ export default function A1V2Landing() {
     items.filter(it => it.type === 'assistant' && it.turn?.runId).map(it => it.turn.runId)
   )
 
-  const loadRuns = () => {
-    listRunsV2(20).then(r => { setRuns(r); setRunsReady(true) })
-      .catch(() => { setRunsReady(false) }) // 失败不销毁已有行（V1 T7 韧性同款）；撤计数行——不把失败呈现成空库
+  /** V2-81 分页取数单点：replace＝覆盖已加载窗口（首拉/下拉刷新/回合收束复拉），
+   * 否则续取一页追加（上拉加载）。在飞闸挡住滚动事件的高频重复触发。 */
+  function fetchRuns({ offset, limit, replace }) {
+    if (listBusyRef.current) return
+    listBusyRef.current = true
+    setListBusy(true)
+    listRunsV2(limit, offset).then(
+      page => {
+        // 行去重：链分组窗界变化不产生重复行（同 run 只留一份）
+        setRuns(prev => (replace
+          ? page
+          : [...prev, ...page.filter(p => !prev.some(x => x.run_id === p.run_id))]))
+        // 恰满＝可能还有更早页；不足＝到底。追加页另加「不前进即停」护栏——本页一行新数据
+        // 都没带来（读口不认 offset 等版本错配）即收口，免得滚动空转反复请求同一窗口。
+        const known = new Set(runsRef.current.map(x => x.run_id))
+        setHasMore(page.length === limit && (replace || page.some(p => !known.has(p.run_id))))
+        setRunsReady(true)
+      },
+      () => { if (replace) setRunsReady(false) } // 失败不销毁已有行（V1 T7 韧性同款）；撤计数行——不把失败呈现成空库
+    ).finally(() => { listBusyRef.current = false; setListBusy(false) })
   }
-  useEffect(() => { loadRuns() }, [])
+
+  /** 重拉已加载窗口（offset 0；窗口不缩水——回合收束与下拉刷新同门）。 */
+  function refreshRuns() {
+    fetchRuns({
+      offset: 0,
+      limit: Math.min(MAX_LIST_LIMIT, Math.max(PAGE_SIZE, runsRef.current.length)),
+      replace: true
+    })
+  }
+
+  /** 上拉加载下一页（offset＝已加载行数——降序行集上跳过已加载部分）。 */
+  function loadMoreRuns() {
+    if (!hasMore || listBusyRef.current) return
+    fetchRuns({ offset: runsRef.current.length, limit: PAGE_SIZE, replace: false })
+  }
+
+  useEffect(() => { runsRef.current = runs }, [runs])
+  useEffect(() => { refreshRuns() }, [])
 
   // V2-78 恢复拍：刷新还原的对话在列表落位后补拉右栏过程步（process 在手即跳过）
   useEffect(() => {
@@ -209,7 +269,22 @@ export default function A1V2Landing() {
   function settleTurn() {
     busyRef.current = false
     setBusy(false)
-    loadRuns()
+    refreshRuns()
+  }
+
+  /** V2-81 上拉加载：滚动到距底阈值内且还有更早页 → 续取下一页。 */
+  function onListScroll(e) {
+    const el = e.currentTarget
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - BOTTOM_TRIGGER) loadMoreRuns()
+  }
+
+  /** V2-81 下拉刷新：容器在顶（scrollTop ≤ 0）时继续向上滚，累计过阈值即重拉第一页。
+   * 桌面无触摸手势——滚轮上滚与顶部「↓ 下拉刷新」行点击两条路都给。 */
+  function onListWheel(e) {
+    const el = listRef.current
+    if (!el || el.scrollTop > 0 || e.deltaY >= 0) { pullRef.current = 0; return }
+    pullRef.current += -e.deltaY
+    if (pullRef.current >= PULL_TRIGGER) { pullRef.current = 0; refreshRuns() }
   }
 
   const setLastTurn = updater => setItems(prev => {
@@ -541,41 +616,64 @@ export default function A1V2Landing() {
 
   return (
     <div style={{ display: 'flex', gap: 16, alignItems: 'stretch', height: '100%' }}>
-      {/* ── 左栏 · 对话（V2-74 对话任务面——followup_of 链分组，一链一行） ── */}
+      {/* ── 左栏 · 对话（V2-74 对话任务面——followup_of 链分组，一链一行；V2-81 分页滚动加载） ── */}
       <Card
-        title={<span>对话{helpIcon('一个多轮追问链＝一个对话任务：行＝链根问句，行 2＝最新轮状态/轮数/时间；整行点击打开对话——中栏全轮次、输入默认继续本对话（上下文自动继承）')}</span>}
+        title={<span>对话{helpIcon('一个多轮追问链＝一个对话任务：行＝链根问句，行 2＝最新轮状态/轮数/时间；整行点击打开对话——中栏全轮次、输入默认继续本对话（上下文自动继承）。列表滚到底自动加载更早的对话；在顶部继续上滑或点「↓ 下拉刷新」即重拉')}</span>}
         extra={(
           <Button size="small" type="text" disabled={busy} onClick={startNewSession}>＋新会话</Button>
         )}
         size="small"
         style={{ width: 250, flexShrink: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}
-        styles={{ body: { flex: 1, minHeight: 0, overflowY: 'auto' } }}>
-        {/* UI-14 同位纪律：计数行只在数据在位时渲染——拉取失败≠空库（不撒「共 0 条」的谎） */}
-        {runsReady && <div style={{ ...dim, marginBottom: 4 }}>{`共 ${threads.length} 个对话`}</div>}
-        <List size="small" dataSource={threads} locale={{ emptyText: '暂无数据' }}
-          renderItem={t => {
-            const sel = selectedThreadId === t.rootId
-            return (
-              <List.Item data-selected={sel ? 'true' : 'false'}
-                style={{
-                  cursor: busy ? 'wait' : 'pointer', padding: '4px 6px', borderRadius: 6,
-                  background: sel ? 'rgba(22,119,255,0.18)' : 'transparent' // 选中行高亮（与未选中可辨）
-                }}
-                onClick={() => openThread(t)}>
-                <div>
-                  <div style={{ fontSize: 13 }}>
-                    {t.latest.status === 'waiting_ask' && (
-                      <QuestionCircleOutlined style={{ color: '#e8b339', marginRight: 6 }} />
-                    )}
-                    {(t.title || '').slice(0, 18)}
+        styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' } }}>
+        <div ref={listRef} data-testid="a1v2-list" onScroll={onListScroll} onWheel={onListWheel}
+          style={{ flex: 1, minHeight: 0, overflowY: 'auto', paddingRight: 4 }}>
+          {/* V2-81 下拉刷新（列表顶部）：点击即重拉已加载窗口；顶部继续上滑过阈值同效（onWheel） */}
+          <div data-testid="a1v2-refresh" onClick={refreshRuns}
+            style={{ ...dim, textAlign: 'center', padding: '2px 0 6px', cursor: 'pointer', userSelect: 'none' }}>
+            {listBusy ? '刷新中…' : '↓ 下拉刷新'}
+          </div>
+          {/* UI-14 同位纪律：计数行只在数据在位时渲染——拉取失败≠空库（不撒「共 0 条」的谎） */}
+          {runsReady && (
+            <div style={{ ...dim, marginBottom: 4 }}>
+              {hasMore ? `已加载 ${threads.length} 个对话` : `共 ${threads.length} 个对话`}
+            </div>
+          )}
+          <List size="small" dataSource={threads} locale={{ emptyText: '暂无数据' }}
+            renderItem={t => {
+              const sel = selectedThreadId === t.rootId
+              return (
+                <List.Item data-selected={sel ? 'true' : 'false'}
+                  style={{
+                    cursor: busy ? 'wait' : 'pointer', padding: '4px 6px', borderRadius: 6,
+                    background: sel ? 'rgba(22,119,255,0.18)' : 'transparent' // 选中行高亮（与未选中可辨）
+                  }}
+                  onClick={() => openThread(t)}>
+                  <div>
+                    <div style={{ fontSize: 13 }}>
+                      {t.latest.status === 'waiting_ask' && (
+                        <QuestionCircleOutlined style={{ color: '#e8b339', marginRight: 6 }} />
+                      )}
+                      {(t.title || '').slice(0, 18)}
+                    </div>
+                    <div style={dim}>
+                      {`${STATUS_TEXT[t.latest.status] ?? t.latest.status} · ${t.rounds.length} 轮 · ${fmtTime(t.latest.created_at)}`}
+                    </div>
                   </div>
-                  <div style={dim}>
-                    {`${STATUS_TEXT[t.latest.status] ?? t.latest.status} · ${t.rounds.length} 轮 · ${fmtTime(t.latest.created_at)}`}
-                  </div>
-                </div>
-              </List.Item>
-            )
-          }} />
+                </List.Item>
+              )
+            }} />
+          {/* V2-81 上拉加载（列表底部）：滚动到底自动续取下一页；三态＝可加载/加载中/到底 */}
+          {hasMore && (
+            <div data-testid="a1v2-loadmore" style={{ ...dim, textAlign: 'center', padding: '6px 0' }}>
+              {listBusy ? '加载中…' : '上拉加载更多'}
+            </div>
+          )}
+          {runsReady && !hasMore && threads.length > 0 && (
+            <div data-testid="a1v2-loadmore" style={{ ...dim, textAlign: 'center', padding: '6px 0' }}>
+              已全部加载
+            </div>
+          )}
+        </div>
       </Card>
 
       {/* ── 中栏 · 对话流（选中对话＝全轮次＋新轮流式追加；未选＝实时流） ── */}

@@ -81,9 +81,11 @@ export async function getRunV2(runId) {
   return res.json()
 }
 
-/** 最近任务列表（V2-73 会话历史读口——created_at 降序，answer 全文随行）。 */
-export async function listRunsV2(limit = 20) {
-  const res = await fetch(`${API_BASE}/v2/chat/runs?limit=${limit}`, {
+/** 最近任务列表（V2-73 会话历史读口——created_at 降序，answer 全文随行）。
+ * V2-81 翻页：offset＝在降序行集上跳过的行数（缺省 0；后端负数按 0、越界＝空页，均静默）。
+ */
+export async function listRunsV2(limit = 20, offset = 0) {
+  const res = await fetch(`${API_BASE}/v2/chat/runs?limit=${limit}&offset=${offset}`, {
     headers: { ...authHeaders() }
   })
   if (!res.ok) {
